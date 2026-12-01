@@ -712,3 +712,231 @@ test("a cold start does not get the biometric grace period", () => {
   };
   assert.equal(lock.restore(stale).state, "locked");
 });
+
+// The floor under the absence is a window, and a window has two edges: an
+// absence of exactly minus the grace period is a clock correction, and one
+// millisecond further back is an absence that cannot be measured.
+test("a backwards skew of exactly the grace period is still a short trip", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+
+  lock.background();
+  time.advance(-2000);
+  assert.equal(lock.foreground().state, "unlocked");
+});
+
+test("a backwards skew one millisecond past the grace period locks", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+
+  lock.background();
+  time.advance(-2001);
+  const snapshot = lock.foreground();
+
+  assert.equal(snapshot.state, "locked");
+  assert.equal(snapshot.reason, "backgrounded");
+});
+
+// graceMs is also how much skew is forgiven, so asking for no grace period at
+// all asks for no tolerance of a clock that moves back either.
+test("without a grace period any backwards movement locks", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 0 });
+
+  lock.background();
+  time.advance(-1);
+  const snapshot = lock.foreground();
+
+  assert.equal(snapshot.state, "locked");
+  assert.equal(snapshot.reason, "backgrounded");
+});
+
+// A forgiven skew takes the same path as a biometric sheet, which counts the
+// return as activity — stamped with the clock as it reads after the
+// correction, not as it read before.
+test("a forgiven backwards skew restarts the idle clock from the corrected time", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+
+  time.advance(4 * MINUTE);
+  lock.background();
+  time.advance(-200);
+  assert.equal(lock.foreground().state, "unlocked");
+
+  time.advance(4 * MINUTE);
+  assert.equal(lock.check().state, "unlocked", "the return counted as activity");
+
+  time.advance(MINUTE + 200);
+  const snapshot = lock.check();
+  assert.equal(snapshot.state, "locked");
+  assert.equal(snapshot.reason, "idle");
+});
+
+test("a zero background timeout still forgives a small backwards skew", () => {
+  const time = clock();
+  const lock = lockWith(time, { idleAfterMs: 30 * MINUTE, backgroundAfterMs: 0, graceMs: 2000 });
+
+  lock.background();
+  time.advance(-500);
+  assert.equal(lock.foreground().state, "unlocked");
+});
+
+// backgroundAfterMs: Infinity is a lock that only applies while the app is
+// open, so no absence is ever long enough to close it. An absence that cannot
+// be measured at all is a different matter.
+test("an unmeasurable absence locks even when no absence is long enough to", () => {
+  const time = clock();
+  const lock = lockWith(time, {
+    idleAfterMs: 30 * MINUTE,
+    backgroundAfterMs: Number.POSITIVE_INFINITY,
+    graceMs: 2000,
+  });
+
+  lock.background();
+  time.advance(-60 * MINUTE);
+  const snapshot = lock.foreground();
+
+  assert.equal(snapshot.state, "locked");
+  assert.equal(snapshot.reason, "backgrounded");
+});
+
+// With no departure behind the return there is no absence to find negative, so
+// the clock moving back leaves the session alone — and is not a tap either.
+test("a backwards skew with no recorded departure neither locks nor refreshes activity", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+  const before = lock.snapshot.lastActivityAt;
+
+  time.advance(-60 * MINUTE);
+  const snapshot = lock.foreground();
+
+  assert.equal(snapshot.state, "unlocked");
+  assert.equal(snapshot.lastActivityAt, before, "a clock correction is not activity");
+  assert.equal(lock.check().state, "unlocked");
+});
+
+test("the lock a backwards skew closes is announced once", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+  const seen: Snapshot[] = [];
+  lock.subscribe((snapshot) => seen.push(snapshot));
+
+  lock.background();
+  time.advance(-2 * 60 * MINUTE);
+  lock.foreground();
+
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]?.state, "locked");
+  assert.equal(seen[0]?.reason, "backgrounded");
+  assert.equal(lock.msUntilIdleLock, 0, "no countdown on a closed session");
+
+  lock.foreground();
+  assert.equal(seen.length, 1, "a second return changes nothing");
+});
+
+test("unlocking after a skew lock counts from the corrected clock", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+
+  lock.background();
+  time.advance(-2 * 60 * MINUTE);
+  assert.equal(lock.foreground().state, "locked");
+
+  lock.unlock();
+  time.advance(4 * MINUTE);
+  assert.equal(lock.check().state, "unlocked");
+
+  time.advance(MINUTE);
+  assert.equal(lock.check().reason, "idle");
+});
+
+// restore() has the same floor and the same edges: a stamp exactly the grace
+// period ahead of now is a correction made between the write and the read.
+test("a stored stamp exactly the grace period ahead restores unlocked", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+
+  const restored = lock.restore({
+    state: "unlocked",
+    lastActivityAt: new Date(time.now().getTime() + 2000).toISOString(),
+    reason: null,
+  });
+
+  assert.equal(restored.state, "unlocked");
+  assert.equal(restored.reason, null);
+});
+
+test("a stored stamp one millisecond further ahead restores locked", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+  const seen: Snapshot[] = [];
+  lock.subscribe((snapshot) => seen.push(snapshot));
+
+  const restored = lock.restore({
+    state: "unlocked",
+    lastActivityAt: new Date(time.now().getTime() + 2001).toISOString(),
+    reason: null,
+  });
+
+  assert.equal(restored.state, "locked");
+  assert.equal(restored.reason, "backgrounded");
+  assert.equal(seen.length, 1, "the screen is told");
+});
+
+test("without a grace period a stored stamp a millisecond ahead restores locked", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 0 });
+
+  const restored = lock.restore({
+    state: "unlocked",
+    lastActivityAt: new Date(time.now().getTime() + 1).toISOString(),
+    reason: null,
+  });
+
+  assert.equal(restored.state, "locked");
+  assert.equal(restored.reason, "backgrounded");
+});
+
+test("a stored stamp in the future locks a session no absence would close", () => {
+  const time = clock();
+  const lock = lockWith(time, {
+    idleAfterMs: 30 * MINUTE,
+    backgroundAfterMs: Number.POSITIVE_INFINITY,
+    graceMs: 2000,
+  });
+
+  const restored = lock.restore({
+    state: "unlocked",
+    lastActivityAt: new Date(time.now().getTime() + MINUTE).toISOString(),
+    reason: null,
+  });
+
+  assert.equal(restored.state, "locked");
+  assert.equal(restored.reason, "backgrounded");
+});
+
+// Through the wiring: a clock set back while the app is away reaches
+// foreground() as an absence that cannot be measured, and the screen hears it.
+test("attach locks on return when the clock was set back while away", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+  const seen: Snapshot[] = [];
+
+  let listener: ((state: string) => void) | null = null;
+  const appState: AppStateLike = {
+    addEventListener(_type, callback) {
+      listener = callback;
+      return { remove() {} };
+    },
+  };
+  const timer: Timer = { set: () => 1, clear() {} };
+
+  attach(lock, { appState, onChange: (s) => seen.push(s), timer });
+
+  listener!("background");
+  time.advance(-60 * MINUTE);
+  listener!("active");
+
+  assert.equal(seen.at(-1)?.state, "locked");
+  assert.equal(seen.at(-1)?.reason, "backgrounded");
+});
