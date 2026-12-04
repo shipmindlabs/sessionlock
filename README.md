@@ -2,16 +2,20 @@
 
 Lock a mobile app after inactivity, counted with a clock that cannot be paused.
 
-Banking and health apps all need this, and the naive version has a hole big
-enough to walk through: **`setTimeout` does not run while the app is
+## The problem
+
+Banking and health apps all need an inactivity lock, and the naive version has a
+hole big enough to walk through: **`setTimeout` does not run while the app is
 backgrounded**, and on iOS it does not run while the device is asleep either. An
 app that locks "after five minutes of inactivity" using a timer does not lock at
 all when the phone is put down for an hour. The timer fires late, or never, and
-the session stays open in the app switcher.
+the session stays open in the app switcher — the one place the lock was bought
+for.
 
 The fix is not a better timer. It is to stop counting elapsed time and start
 comparing timestamps: record when activity last happened, and on every return to
-the foreground ask how long ago that was.
+the foreground ask how long ago that was. A timer then becomes an optimisation
+for the app that stays open, not the mechanism that closes the lock.
 
 ```console
 $ npm run demo
@@ -59,6 +63,9 @@ const detach = attach(lock, {
   onChange: (snapshot) => setLocked(snapshot.state === "locked"),
 });
 
+// on a cold start, with whatever was last written to storage
+lock.restore(stored);
+
 // on any interaction
 <Pressable onPress={() => lock.touch()} />
 
@@ -66,26 +73,61 @@ const detach = attach(lock, {
 lock.unlock();
 ```
 
-The timeouts are checked when the lock is built: a duration that is not a
-non-negative number — `Number("5m")` is `NaN` — throws a `RangeError` naming the
-option, rather than producing a lock that never closes.
+## Options
 
-`attach` also reads `appState.currentState`. A process launched into the
-background — by a silent push or a background fetch — is never sent a change
-event for the departure it began in, so `attach` records one, and the background
-timeout applies when the user finally opens the app. Restoring a stored session
-keeps that departure, so `attach` then `restore` and `restore` then `attach`
-reach the same place.
+| | Default | |
+|---|---|---|
+| `idleAfterMs` | required | How long without activity before locking. |
+| `backgroundAfterMs` | `idleAfterMs` | How long in the background before locking. Usually the shorter of the two. `0` locks on leaving. |
+| `graceMs` | `1500` | How long an absence may be and still count as a trip through a system prompt rather than leaving. Also how much backwards clock movement is forgiven. Must be finite: an endless grace period is a lock that never closes on return. |
+| `now` | `() => new Date()` | The clock. See below. |
+
+The durations are checked when the lock is built: one that is not a non-negative
+number — `Number("5m")` is `NaN` — throws a `RangeError` naming the option,
+rather than producing a lock that never closes.
+
+## The lock
+
+`touch()` records activity. It is ignored while locked, where a tap on the
+passcode screen is not evidence that the session is live, and ignored while the
+app is away: a headless task, a push handler or a network callback runs with
+nobody in front of the screen, so it is not the user.
+
+`background()` and `foreground()` are the two halves of the mechanism, and
+`attach` calls them for you. `check()` asks whether the idle deadline has
+passed, `lock()` closes the lock deliberately, and `unlock()` opens it and
+starts the idle clock again from now.
+
+`restore(snapshot)` takes what was last written to storage and judges it by the
+age of its last activity. A snapshot that was locked, or that cannot be read —
+an older version of the app wrote it, a write was cut short, a value was edited
+by hand — restores locked, because a snapshot nobody can read is no reason to
+leave a session open.
+
+`snapshot` is the value to persist, `locked` is the one a screen usually wants,
+and `msUntilIdleLock` is the countdown, `0` once the lock has closed.
+
+`subscribe(listener)` reports every real change — a lock closing, or an unlock
+of a session that was closed, but not an `unlock()` on one already open — and
+returns a function that stops it.
+
+## The wiring
+
+`attach` listens for foreground and background transitions and returns a
+function that removes the listener and cancels the timer.
+
+It also reads `appState.currentState`. A process launched into the background —
+by a silent push or a background fetch — is never sent a change event for the
+departure it began in, so `attach` records one, and the background timeout
+applies when the user finally opens the app. Restoring a stored session keeps
+that departure, so `attach` then `restore` and `restore` then `attach` reach the
+same place.
 
 `attach` also polls while the app is open, so the lock appears promptly for
 someone looking at the screen. That poll is an optimisation, not the mechanism —
 which is the distinction the whole library rests on. It wakes when the idle
 deadline falls due, which means `idleAfterMs: Infinity` — a lock that applies
-only on leaving — sets no timer at all.
-
-`lock.subscribe(listener)` reports every real change — a lock closing, or an
-unlock of a session that was closed, but not an `unlock()` on one already open —
-and returns a function that stops it. `attach` uses it so that unlocking
+only on leaving — sets no timer at all. It uses `subscribe` so that unlocking
 restarts the poll straight away, instead of leaving the session unpolled until
 the app next changes state.
 
