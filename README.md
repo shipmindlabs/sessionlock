@@ -56,11 +56,18 @@ new.
 ## Use
 
 ```ts
-const lock = new SessionLock({ idleAfterMs: 5 * 60_000, backgroundAfterMs: 60_000 });
+const lock = new SessionLock({
+  idleAfterMs: 5 * 60_000,
+  backgroundAfterMs: 60_000,
+  warnBeforeMs: 30_000,
+});
 
 const detach = attach(lock, {
   appState: AppState,
-  onChange: (snapshot) => setLocked(snapshot.state === "locked"),
+  onChange: (snapshot) => {
+    setLocked(snapshot.state === "locked");
+    setClosingSoon(snapshot.warning === true);
+  },
 });
 
 // on a cold start, with whatever was last written to storage
@@ -79,6 +86,7 @@ lock.unlock();
 |---|---|---|
 | `idleAfterMs` | required | How long without activity before locking. |
 | `backgroundAfterMs` | `idleAfterMs` | How long in the background before locking. Usually the shorter of the two. `0` locks on leaving. |
+| `warnBeforeMs` | `0` | How long before the idle deadline a session counts as closing soon, so a screen can ask "still there?". `0` never warns. |
 | `graceMs` | `1500` | How long an absence may be and still count as a trip through a system prompt rather than leaving. Also how much backwards clock movement is forgiven. Must be finite: an endless grace period is a lock that never closes on return. |
 | `now` | `() => new Date()` | The clock. See below. |
 
@@ -104,12 +112,22 @@ an older version of the app wrote it, a write was cut short, a value was edited
 by hand — restores locked, because a snapshot nobody can read is no reason to
 leave a session open.
 
-`snapshot` is the value to persist, `locked` is the one a screen usually wants,
-and `msUntilIdleLock` is the countdown, `0` once the lock has closed.
+A session within `warnBeforeMs` of its idle deadline is `warning`, which is how
+a screen offers "still there?" rather than closing on someone mid-sentence. It
+is read from the clock rather than stored, so a tap clears it and a restored
+snapshot is judged again by the age of its last activity — a stored `warning` is
+not evidence of anything. It applies to the idle deadline only: an absence has
+nobody to warn.
 
-`subscribe(listener)` reports every real change — a lock closing, or an unlock
-of a session that was closed, but not an `unlock()` on one already open — and
-returns a function that stops it.
+`snapshot` is the value to persist, `locked` is the one a screen usually wants,
+and `msUntilIdleLock` and `msUntilIdleWarning` are the countdowns, `0` once
+their moment has passed.
+
+`subscribe(listener)` reports every real change — a lock closing, a warning
+falling due or cleared, or an unlock of a session that was closed, but not an
+`unlock()` on one already open — and returns a function that stops it. A
+warning falls due with the passage of time rather than with a call, so what
+notices it is whatever asks the clock next: usually the poll.
 
 ## The wiring
 
@@ -126,10 +144,10 @@ same place.
 `attach` also polls while the app is open, so the lock appears promptly for
 someone looking at the screen. That poll is an optimisation, not the mechanism —
 which is the distinction the whole library rests on. It wakes when the idle
-deadline falls due, which means `idleAfterMs: Infinity` — a lock that applies
-only on leaving — sets no timer at all. It uses `subscribe` so that unlocking
-restarts the poll straight away, instead of leaving the session unpolled until
-the app next changes state.
+deadline falls due, and earlier when a warning does, which means
+`idleAfterMs: Infinity` — a lock that applies only on leaving — sets no timer at
+all. It uses `subscribe` so that unlocking restarts the poll straight away,
+instead of leaving the session unpolled until the app next changes state.
 
 ## The clock
 
@@ -172,8 +190,8 @@ switcher is a separate, platform-specific job.
 
 | | |
 |---|---|
-| Implemented | idle and background timeouts, grace period for system prompts, manual lock, restore across cold starts, clock skew, countdown, change subscription, lifecycle wiring with cleanup |
-| Not yet | a React hook wrapper, persistence helpers, a warning callback shortly before locking, per-screen sensitivity |
+| Implemented | idle and background timeouts, grace period for system prompts, manual lock, restore across cold starts, clock skew, countdown, warning before the idle deadline, change subscription, lifecycle wiring with cleanup |
+| Not yet | a React hook wrapper, persistence helpers, per-screen sensitivity |
 
 ## Development
 

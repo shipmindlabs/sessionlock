@@ -29,6 +29,13 @@ export type Snapshot = {
   readonly lastActivityAt: string | null;
   /** Why the lock closed, for the screen that asks for a passcode. */
   readonly reason: LockReason | null;
+  /**
+   * Whether the idle deadline is close enough to say so. A reading of the
+   * clock rather than something stored: a restored snapshot is judged again by
+   * the age of its last activity, and one written before this field existed is
+   * read without it.
+   */
+  readonly warning?: boolean;
 };
 
 export type LockReason =
@@ -49,6 +56,13 @@ export type Options = {
    * with the grace period still covering a trip through a system prompt.
    */
   readonly backgroundAfterMs?: number;
+  /**
+   * How long before the idle deadline a session counts as closing soon, so a
+   * screen can ask "still there?" instead of closing on someone mid-sentence.
+   * Defaults to zero, which never warns. It applies to the idle deadline only:
+   * an absence has nobody to warn.
+   */
+  readonly warnBeforeMs?: number;
   /**
    * A short grace period so that returning from a system prompt — a biometric
    * sheet, a permission dialog, a share sheet — does not count as leaving the
@@ -105,6 +119,7 @@ export class SessionLock {
   #leftForegroundAt: number | null = null;
   #reason: LockReason | null = null;
   #listeners = new Set<(snapshot: Snapshot) => void>();
+  #reported: Snapshot;
   #options: Required<Options>;
 
   constructor(options: Options) {
@@ -124,8 +139,10 @@ export class SessionLock {
       graceMs,
       now: options.now ?? (() => new Date()),
       idleAfterMs,
+      warnBeforeMs: duration("warnBeforeMs", options.warnBeforeMs ?? 0),
     };
     this.#lastActivityAt = this.#options.now().getTime();
+    this.#reported = this.snapshot;
   }
 
   get snapshot(): Snapshot {
@@ -133,6 +150,7 @@ export class SessionLock {
       state: this.#state,
       lastActivityAt: this.#lastActivityAt ? new Date(this.#lastActivityAt).toISOString() : null,
       reason: this.#reason,
+      warning: this.warning,
     };
   }
 
@@ -145,6 +163,29 @@ export class SessionLock {
     if (this.#state === "locked") return 0;
     const elapsed = this.#options.now().getTime() - this.#lastActivityAt;
     return Math.max(0, this.#options.idleAfterMs - elapsed);
+  }
+
+  /**
+   * Milliseconds until the session counts as closing soon, or 0 when it
+   * already does.
+   */
+  get msUntilIdleWarning(): number {
+    if (this.#state === "locked") return 0;
+    const { idleAfterMs, warnBeforeMs } = this.#options;
+    // A window as long as the idle limit covers the whole session. Left to the
+    // subtraction below it would also be Infinity minus Infinity for a lock
+    // that only applies on leaving, and NaN is under no limit and over none.
+    if (warnBeforeMs >= idleAfterMs) return 0;
+    const elapsed = this.#options.now().getTime() - this.#lastActivityAt;
+    return Math.max(0, idleAfterMs - warnBeforeMs - elapsed);
+  }
+
+  /**
+   * Whether the session is inside its warning window. Part of the snapshot, so
+   * a screen hears it along with everything else.
+   */
+  get warning(): boolean {
+    return this.#options.warnBeforeMs > 0 && this.#state === "unlocked" && this.msUntilIdleWarning === 0;
   }
 
   /**
@@ -171,6 +212,7 @@ export class SessionLock {
   touch(): this {
     if (this.#state === "locked" || this.#leftForegroundAt !== null) return this;
     this.#lastActivityAt = this.#options.now().getTime();
+    this.#announce();
     return this;
   }
 
@@ -181,9 +223,9 @@ export class SessionLock {
   check(): Snapshot {
     if (this.#state === "locked") return this.snapshot;
     if (this.#options.now().getTime() - this.#lastActivityAt >= this.#options.idleAfterMs) {
-      this.#lock("idle");
+      return this.#lock("idle");
     }
-    return this.snapshot;
+    return this.#announce();
   }
 
   /**
@@ -204,7 +246,7 @@ export class SessionLock {
     // only when the user moves on. Both arrive here, so the later call must not
     // move the departure — that dropped the time spent in the switcher.
     if (this.#leftForegroundAt === null) this.#leftForegroundAt = now;
-    return this.snapshot;
+    return this.#announce();
   }
 
   /**
@@ -225,7 +267,7 @@ export class SessionLock {
     // and reopened a session that had been idle for an hour.
     if (leftAt === null) {
       if (now - this.#lastActivityAt >= this.#options.idleAfterMs) return this.#lock("idle");
-      return this.snapshot;
+      return this.#announce();
     }
 
     const away = now - leftAt;
@@ -242,11 +284,11 @@ export class SessionLock {
     // moment. Counting that as leaving locks the user out of their own unlock.
     if (away <= this.#options.graceMs) {
       this.#lastActivityAt = now;
-      return this.snapshot;
+      return this.#announce();
     }
     if (away >= this.#options.backgroundAfterMs) return this.#lock("backgrounded");
     if (now - this.#lastActivityAt >= this.#options.idleAfterMs) return this.#lock("idle");
-    return this.snapshot;
+    return this.#announce();
   }
 
   /** Lock deliberately. */
@@ -256,13 +298,11 @@ export class SessionLock {
 
   /** The user authenticated. The idle clock starts again from now. */
   unlock(): Snapshot {
-    const state = this.#state;
-    const reason = this.#reason;
     this.#state = "unlocked";
     this.#reason = null;
     this.#leftForegroundAt = null;
     this.#lastActivityAt = this.#options.now().getTime();
-    return this.#announce(state, reason);
+    return this.#announce();
   }
 
   /**
@@ -273,12 +313,9 @@ export class SessionLock {
    * would mean force-quitting the app is a way around the lock.
    */
   restore(snapshot: Snapshot): Snapshot {
-    const state = this.#state;
-    const reason = this.#reason;
-
     if (!readable(snapshot) || snapshot.state === "locked" || !snapshot.lastActivityAt) {
       this.#close(storedReason(snapshot.reason));
-      return this.#announce(state, reason);
+      return this.#announce();
     }
     this.#lastActivityAt = new Date(snapshot.lastActivityAt).getTime();
     this.#state = "unlocked";
@@ -298,7 +335,7 @@ export class SessionLock {
     if (away < -this.#options.graceMs) this.#close("backgrounded");
     else if (away >= this.#options.backgroundAfterMs) this.#close("backgrounded");
     else if (away >= this.#options.idleAfterMs) this.#close("idle");
-    return this.#announce(state, reason);
+    return this.#announce();
   }
 
   #close(reason: LockReason): void {
@@ -308,17 +345,29 @@ export class SessionLock {
   }
 
   #lock(reason: LockReason): Snapshot {
-    const state = this.#state;
-    const previous = this.#reason;
     this.#close(reason);
-    return this.#announce(state, previous);
+    return this.#announce();
   }
 
   // Every path that closes the lock goes through #close, so announcing here
   // covers methods added later as well as the ones that exist today.
-  #announce(state: LockState, reason: LockReason | null): Snapshot {
+  //
+  // What listeners last heard is compared, rather than the state at the start
+  // of the call: a warning falls due with the passage of time rather than with
+  // a call, so there is nothing for the call itself to have changed.
+  // lastActivityAt is deliberately not compared — a tap is not a change a
+  // screen needs waking for.
+  #announce(): Snapshot {
     const snapshot = this.snapshot;
-    if (state === this.#state && reason === this.#reason) return snapshot;
+    const last = this.#reported;
+    if (
+      last.state === snapshot.state &&
+      last.reason === snapshot.reason &&
+      last.warning === snapshot.warning
+    ) {
+      return snapshot;
+    }
+    this.#reported = snapshot;
     for (const listener of this.#listeners) listener(snapshot);
     return snapshot;
   }

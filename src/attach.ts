@@ -63,14 +63,19 @@ export function attach(lock: SessionLock, options: AttachOptions): () => void {
       handle = null;
     }
     if (lock.locked) return;
-    const due = lock.msUntilIdleLock;
+    const idle = lock.msUntilIdleLock;
+    const warning = lock.msUntilIdleWarning;
+    // Wake for the warning as well, so a screen asking "still there?" gets it
+    // when it falls due rather than at the next app state change. Once it is
+    // due, the deadline itself is all that is left to wake for.
+    const due = warning > 0 && warning < idle ? warning : idle;
     // idleAfterMs: Infinity is a lock that only applies on leaving, so there is
     // no idle deadline to wake for. Handing that to setTimeout gave a 1 ms
     // timer that re-armed forever and reported on every tick.
     if (!Number.isFinite(due)) return;
-    // Wake exactly when the idle deadline falls due, not on a fixed interval. A
-    // deadline beyond what a timer can hold is woken for early, which only
-    // checks and reschedules.
+    // Wake exactly when the deadline falls due, not on a fixed interval. One
+    // beyond what a timer can hold is woken for early, which only checks and
+    // reschedules.
     handle = timer.set(() => {
       options.onChange(lock.check());
       schedule();
