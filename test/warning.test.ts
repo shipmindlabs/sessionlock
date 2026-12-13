@@ -74,6 +74,31 @@ test("a subscriber hears a warning fall due and a tap clear it", () => {
   assert.equal(lock.msUntilIdleWarning, 4 * MINUTE, "the tap moved the deadline");
 });
 
+// Every listener wired to the same lock is a screen that has to agree with the
+// others, and one that stops listening must not be told anything further.
+test("every subscriber hears the warning, and one that stops hears no more", () => {
+  const time = clock();
+  const lock = lockWith(time, { warnBeforeMs: MINUTE });
+  const banner: Snapshot[] = [];
+  const screen: Snapshot[] = [];
+  const stop = lock.subscribe((snapshot) => banner.push(snapshot));
+  lock.subscribe((snapshot) => screen.push(snapshot));
+
+  time.advance(4 * MINUTE);
+  lock.check();
+  assert.equal(banner.at(-1)?.warning, true);
+  assert.equal(screen.at(-1)?.warning, true);
+
+  stop();
+  stop();
+
+  time.advance(MINUTE);
+  lock.check();
+  assert.equal(banner.length, 1, "the banner unsubscribed before the lock closed");
+  assert.equal(screen.length, 2);
+  assert.equal(screen.at(-1)?.reason, "idle");
+});
+
 test("unlocking clears the warning the lock closed on", () => {
   const time = clock();
   const lock = lockWith(time, { warnBeforeMs: MINUTE });
@@ -83,6 +108,21 @@ test("unlocking clears the warning the lock closed on", () => {
   lock.unlock();
   assert.equal(lock.snapshot.warning, false);
   assert.equal(lock.msUntilIdleWarning, 4 * MINUTE);
+});
+
+// A locked screen is already asking for a passcode, so there is nothing left to
+// warn about and no countdown to one.
+test("locking during a warning leaves nothing to warn about", () => {
+  const time = clock();
+  const lock = lockWith(time, { warnBeforeMs: MINUTE });
+
+  time.advance(4 * MINUTE);
+  assert.equal(lock.warning, true);
+
+  lock.lock();
+  assert.equal(lock.warning, false);
+  assert.equal(lock.msUntilIdleWarning, 0, "no countdown on a closed session");
+  assert.equal(lock.snapshot.warning, false);
 });
 
 // The warning is read from the clock, so a stored one is not evidence of
@@ -102,6 +142,84 @@ test("a stored warning is not read back", () => {
   assert.equal(restored.state, "unlocked");
   assert.equal(restored.warning, false);
   assert.equal(lock.msUntilIdleWarning, 4 * MINUTE);
+});
+
+// The other half of reading it from the clock: a snapshot stored without a
+// warning, restored inside the window, warns at once — and the screen hears it
+// rather than waiting for the poll to come round.
+test("a session restored inside the window warns at once", () => {
+  const time = clock();
+  const lock = lockWith(time, { warnBeforeMs: MINUTE });
+  const seen: Snapshot[] = [];
+  lock.subscribe((snapshot) => seen.push(snapshot));
+
+  const restored = lock.restore({
+    state: "unlocked",
+    lastActivityAt: new Date(time.now().getTime() - 4 * MINUTE).toISOString(),
+    reason: null,
+  });
+
+  assert.equal(restored.state, "unlocked");
+  assert.equal(restored.warning, true);
+  assert.equal(lock.msUntilIdleLock, MINUTE);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]?.warning, true);
+});
+
+test("a restored session that is past its deadline warns about nothing", () => {
+  const time = clock();
+  const lock = lockWith(time, { warnBeforeMs: MINUTE });
+
+  const restored = lock.restore({
+    state: "unlocked",
+    lastActivityAt: new Date(time.now().getTime() - 60 * MINUTE).toISOString(),
+    reason: null,
+    warning: true,
+  });
+
+  assert.equal(restored.state, "locked");
+  assert.equal(restored.reason, "backgrounded");
+  assert.equal(restored.warning, false);
+});
+
+// A trip through a biometric sheet counts the return as activity, which moves
+// the deadline — so the banner that was up on the way out has to come down.
+test("a trip through a system prompt clears a warning", () => {
+  const time = clock();
+  const lock = lockWith(time, { warnBeforeMs: MINUTE, graceMs: 2000 });
+  const seen: Snapshot[] = [];
+  lock.subscribe((snapshot) => seen.push(snapshot));
+
+  time.advance(4 * MINUTE);
+  assert.equal(lock.background().warning, true, "leaving a session that is warning");
+
+  time.advance(800);
+  const back = lock.foreground();
+  assert.equal(back.state, "unlocked");
+  assert.equal(back.warning, false);
+  assert.equal(lock.msUntilIdleWarning, 4 * MINUTE);
+  assert.deepEqual(seen.map((snapshot) => snapshot.warning), [true, false]);
+});
+
+// touch() is ignored while the app is away, so a push handler cannot clear a
+// warning the user has not answered. A longer absence that is still under both
+// limits comes back to the same warning.
+test("a warning is not cleared by activity while the app is away", () => {
+  const time = clock();
+  const lock = lockWith(time, { warnBeforeMs: MINUTE, backgroundAfterMs: 30 * MINUTE });
+
+  time.advance(4 * MINUTE);
+  lock.background();
+  assert.equal(lock.warning, true);
+
+  lock.touch();
+  assert.equal(lock.warning, true, "a push handler is not the user");
+  assert.equal(lock.msUntilIdleWarning, 0);
+
+  time.advance(30_000);
+  const back = lock.foreground();
+  assert.equal(back.state, "unlocked");
+  assert.equal(back.warning, true, "still inside the window on return");
 });
 
 test("a warning window as long as the idle limit warns from the start", () => {
@@ -174,4 +292,52 @@ test("the poll wakes for the warning and then for the deadline", () => {
   scheduled!();
   assert.equal(seen.at(-1)?.state, "locked");
   assert.equal(seen.at(-1)?.reason, "idle");
+});
+
+// Attaching to a session that is already warning — a cold start inside the
+// window, or a hook mounted late — leaves only the deadline to wake for.
+test("the poll of a session already warning wakes for the deadline", () => {
+  const time = clock();
+  const lock = lockWith(time, { warnBeforeMs: MINUTE });
+  const delays: number[] = [];
+  const timer: Timer = {
+    set(_callback, ms) {
+      delays.push(ms);
+      return 1;
+    },
+    clear() {},
+  };
+
+  time.advance(4 * MINUTE + 30_000);
+  attach(lock, { appState: pollOnly, onChange: () => {}, timer });
+
+  assert.deepEqual(delays, [30_000], "the warning is due, so it is not what is next");
+});
+
+// The poll keeps a floor under its delay, so a warning falling due in a moment
+// does not arm a timer that fires in a millisecond and re-arms on every tick.
+test("a warning about to fall due does not arm a timer shorter than the floor", () => {
+  const time = clock();
+  const lock = lockWith(time, { warnBeforeMs: MINUTE });
+  const seen: Snapshot[] = [];
+  const delays: number[] = [];
+
+  let scheduled: (() => void) | null = null;
+  const timer: Timer = {
+    set(callback, ms) {
+      delays.push(ms);
+      scheduled = callback;
+      return 1;
+    },
+    clear() {},
+  };
+
+  time.advance(4 * MINUTE - 100);
+  attach(lock, { appState: pollOnly, onChange: (s) => seen.push(s), timer });
+  assert.deepEqual(delays, [250], "100 ms away, woken in 250");
+
+  time.advance(250);
+  scheduled!();
+  assert.equal(seen.at(-1)?.warning, true);
+  assert.equal(delays.at(-1), 59_850, "then the deadline, from the clock rather than the floor");
 });
