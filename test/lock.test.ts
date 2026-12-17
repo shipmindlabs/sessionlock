@@ -428,6 +428,46 @@ test("a stored session with an unknown state restores locked", () => {
   assert.equal(restored.reason, "manual");
 });
 
+// An empty storage entry reads back as null, and reading state off it threw a
+// TypeError before the lock could close — the one unreadable snapshot that
+// left the session open instead of locking it.
+test("a stored null restores locked rather than throwing", () => {
+  const time = clock();
+  const lock = lockWith(time);
+  const restored = lock.restore(null);
+
+  assert.equal(restored.state, "locked");
+  assert.equal(restored.reason, "manual");
+
+  time.advance(60 * MINUTE);
+  assert.equal(lock.check().state, "locked");
+  assert.equal(lock.msUntilIdleLock, 0);
+});
+
+test("no stored snapshot at all restores locked", () => {
+  const time = clock();
+  const restored = lockWith(time).restore(undefined);
+
+  assert.equal(restored.state, "locked");
+  assert.equal(restored.reason, "manual");
+});
+
+test("a stored value that is not an object restores locked", () => {
+  const time = clock();
+  const restored = lockWith(time).restore("unlocked" as unknown as Snapshot);
+
+  assert.equal(restored.state, "locked");
+  assert.equal(restored.reason, "manual");
+});
+
+test("a stored object with no fields restores locked", () => {
+  const time = clock();
+  const restored = lockWith(time).restore({} as Snapshot);
+
+  assert.equal(restored.state, "locked");
+  assert.equal(restored.reason, "manual");
+});
+
 test("an unknown reason is not passed through to the passcode screen", () => {
   const time = clock();
   const restored = lockWith(time).restore({

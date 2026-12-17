@@ -96,20 +96,25 @@ function duration(name: string, value: number): number {
 /**
  * A snapshot arrives from storage, where its type is a promise rather than a
  * guarantee: an older version of the app wrote it, a write was cut short, a
- * value was edited by hand. A snapshot that cannot be read is no reason to
- * leave a session open.
+ * value was edited by hand, JSON.parse handed back null for an empty entry. A
+ * snapshot that cannot be read is no reason to leave a session open, so the
+ * shape is checked before any field of it is.
  */
-function readable(snapshot: Snapshot): boolean {
-  if (snapshot.state !== "locked" && snapshot.state !== "unlocked") return false;
-  if (snapshot.reason !== null && !REASONS.includes(snapshot.reason)) return false;
-  if (snapshot.lastActivityAt && !Number.isFinite(new Date(snapshot.lastActivityAt).getTime())) {
+function readable(snapshot: unknown): snapshot is Snapshot {
+  if (typeof snapshot !== "object" || snapshot === null) return false;
+  const { state, reason, lastActivityAt } = snapshot as Snapshot;
+  if (state !== "locked" && state !== "unlocked") return false;
+  if (reason !== null && !REASONS.includes(reason)) return false;
+  if (lastActivityAt && !Number.isFinite(new Date(lastActivityAt).getTime())) {
     return false;
   }
   return true;
 }
 
-function storedReason(reason: LockReason | null): LockReason {
-  return reason !== null && REASONS.includes(reason) ? reason : "manual";
+function storedReason(snapshot: unknown): LockReason {
+  const reason =
+    typeof snapshot === "object" && snapshot !== null ? (snapshot as Snapshot).reason : null;
+  return REASONS.find((known) => known === reason) ?? "manual";
 }
 
 /** The lock's rule, as a value that can be stored and restored. */
@@ -311,13 +316,20 @@ export class SessionLock {
    * A session that was open when the process died is only still open if its
    * last activity is recent enough. Treating a cold start as a fresh session
    * would mean force-quitting the app is a way around the lock.
+   *
+   * Nothing at all is accepted too: an empty storage entry reads back as null,
+   * and the lock closing is the answer to that as much as to a snapshot whose
+   * fields cannot be read.
    */
-  restore(snapshot: Snapshot): Snapshot {
-    if (!readable(snapshot) || snapshot.state === "locked" || !snapshot.lastActivityAt) {
-      this.#close(storedReason(snapshot.reason));
+  restore(snapshot: Snapshot | null | undefined): Snapshot {
+    // Typed as a snapshot, but checked as a value of unknown shape: reading
+    // state off a stored null threw a TypeError before the lock could close.
+    const stored: unknown = snapshot;
+    if (!readable(stored) || stored.state === "locked" || !stored.lastActivityAt) {
+      this.#close(storedReason(stored));
       return this.#announce();
     }
-    this.#lastActivityAt = new Date(snapshot.lastActivityAt).getTime();
+    this.#lastActivityAt = new Date(stored.lastActivityAt).getTime();
     this.#state = "unlocked";
     this.#reason = null;
     // A departure recorded before this call is kept. attach() stamps one for a
