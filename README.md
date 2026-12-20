@@ -127,7 +127,11 @@ their moment has passed.
 falling due or cleared, or an unlock of a session that was closed, but not an
 `unlock()` on one already open — and returns a function that stops it. A
 warning falls due with the passage of time rather than with a call, so what
-notices it is whatever asks the clock next: usually the poll.
+notices it is whatever asks the clock next: usually the poll. Every listener is
+called even when an earlier one throws, and the first error is then rethrown: a
+screen that fails to render must not keep the others, or the poll, from hearing
+the lock close. The change itself is already in place by the time the error
+surfaces.
 
 ## The wiring
 

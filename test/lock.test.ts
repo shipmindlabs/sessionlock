@@ -352,6 +352,49 @@ test("a subscriber hears the lock that leaving an idled session closes", () => {
   assert.equal(seen[0]?.reason, "idle");
 });
 
+// A screen whose render throws was the first listener, and the plain loop that
+// called it silenced every listener after it — including attach's reschedule.
+test("a listener that throws does not silence the rest", () => {
+  const time = clock();
+  const lock = lockWith(time);
+  const seen: Snapshot[] = [];
+
+  lock.subscribe(() => {
+    throw new Error("render failed");
+  });
+  lock.subscribe((snapshot) => seen.push(snapshot));
+
+  assert.throws(() => lock.lock(), { message: "render failed" });
+
+  assert.equal(seen.length, 1, "the listener behind the throwing one still heard it");
+  assert.equal(seen[0]?.state, "locked");
+  assert.equal(seen[0]?.reason, "manual");
+});
+
+// The error surfaces after the change rather than instead of it: a caller that
+// catches it is looking at a lock that has already closed.
+test("the state a throwing listener was told about is already in place", () => {
+  const time = clock();
+  const lock = lockWith(time);
+  let stateWhenThrown: LockState | null = null;
+
+  lock.subscribe(() => {
+    stateWhenThrown = lock.snapshot.state;
+    throw new Error("first");
+  });
+  lock.subscribe(() => {
+    throw new Error("second");
+  });
+
+  time.advance(6 * MINUTE);
+  assert.throws(() => lock.check(), { message: "first" }, "the first error is the one rethrown");
+
+  assert.equal(stateWhenThrown, "locked");
+  assert.equal(lock.locked, true);
+  assert.equal(lock.snapshot.reason, "idle");
+  assert.doesNotThrow(() => lock.check(), "a change already reported is not announced again");
+});
+
 // Force-quitting the app must not be a way around the lock.
 test("a cold start judges the stored session by its age", () => {
   const time = clock();
@@ -713,6 +756,40 @@ test("unlocking restarts the poll without an app state change", () => {
   scheduled!();
   assert.equal(seen.at(-1)?.state, "locked");
   assert.equal(seen.at(-1)?.reason, "idle");
+});
+
+// attach reschedules through subscribe, so a screen that throws ahead of it in
+// the listener set once cost the session its poll altogether.
+test("a throwing listener does not cost attach its reschedule", () => {
+  const time = clock();
+  const lock = lockWith(time);
+
+  let scheduled: (() => void) | null = null;
+  const timer: Timer = {
+    set(callback) {
+      scheduled = callback;
+      return 1;
+    },
+    clear() {
+      scheduled = null;
+    },
+  };
+  const appState: AppStateLike = { addEventListener: () => ({ remove() {} }) };
+
+  lock.subscribe(() => {
+    throw new Error("render failed");
+  });
+  attach(lock, { appState, onChange: () => {}, timer });
+
+  assert.throws(() => lock.lock(), { message: "render failed" });
+  assert.equal(scheduled, null, "a locked session is not polled");
+
+  assert.throws(() => lock.unlock(), { message: "render failed" });
+  assert.notEqual(scheduled, null, "the poll was set again despite the throw");
+
+  time.advance(6 * MINUTE);
+  assert.throws(() => scheduled!(), { message: "render failed" });
+  assert.equal(lock.locked, true, "and the session still idled out");
 });
 
 test("after detaching, unlocking sets no timer", () => {

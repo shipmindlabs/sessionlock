@@ -380,7 +380,19 @@ export class SessionLock {
       return snapshot;
     }
     this.#reported = snapshot;
-    for (const listener of this.#listeners) listener(snapshot);
+    // One screen throwing is not a reason for the others to miss the lock
+    // closing, and attach() reschedules its poll from here. The state is
+    // already in place above, so an error surfaces after the change rather
+    // than instead of it.
+    let failure: { error: unknown } | null = null;
+    for (const listener of this.#listeners) {
+      try {
+        listener(snapshot);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    if (failure) throw failure.error;
     return snapshot;
   }
 }
