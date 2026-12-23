@@ -41,6 +41,7 @@ const MAX_DELAY_MS = 2_147_483_647;
 
 export type AttachOptions = {
   readonly appState: AppStateLike;
+  /** Called once for each change the lock announces, and for nothing else. */
   readonly onChange: (snapshot: Snapshot) => void;
   readonly timer?: Timer;
 };
@@ -77,10 +78,19 @@ export function attach(lock: SessionLock, options: AttachOptions): () => void {
     // beyond what a timer can hold is woken for early, which only checks and
     // reschedules.
     handle = timer.set(() => {
-      options.onChange(lock.check());
+      lock.check();
       schedule();
     }, Math.min(MAX_DELAY_MS, Math.max(250, due)));
   };
+
+  // The only road to onChange, so a change made by touch(), lock() or unlock()
+  // reaches the screen like one the poll noticed. Rescheduling comes first: an
+  // onChange that throws must not cost the session its poll. Subscribed before
+  // the departure below is recorded, because recording it can close the lock.
+  const unsubscribe = lock.subscribe((snapshot) => {
+    schedule();
+    options.onChange(snapshot);
+  });
 
   // A process launched into the background is already away, and the departure
   // it started in is never announced as a change. Without one recorded here,
@@ -90,13 +100,11 @@ export function attach(lock: SessionLock, options: AttachOptions): () => void {
   const initial = options.appState.currentState;
   if (initial === "background" || initial === "inactive") lock.background();
 
-  // Without this, a session unlocked between app state changes had no timer
-  // until the next one, so a user who never left the app did not idle out.
-  const unsubscribe = lock.subscribe(() => schedule());
-
   const subscription = options.appState.addEventListener("change", (state) => {
-    const snapshot = state === "active" ? lock.foreground() : lock.background();
-    options.onChange(snapshot);
+    if (state === "active") lock.foreground();
+    else lock.background();
+    // A return can move the deadline without changing anything a screen shows,
+    // and the subscription above is silent then.
     schedule();
   });
 

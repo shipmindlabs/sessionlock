@@ -294,6 +294,42 @@ test("the poll wakes for the warning and then for the deadline", () => {
   assert.equal(seen.at(-1)?.reason, "idle");
 });
 
+// onChange was once called only from the poll and from app state changes, so
+// the banner the poll put up stayed up after the tap that answered it.
+test("a tap that clears a warning reaches onChange", () => {
+  const time = clock();
+  const lock = lockWith(time, { warnBeforeMs: MINUTE });
+  const seen: Snapshot[] = [];
+  const delays: number[] = [];
+
+  let scheduled: (() => void) | null = null;
+  const timer: Timer = {
+    set(callback, ms) {
+      delays.push(ms);
+      scheduled = callback;
+      return 1;
+    },
+    clear() {},
+  };
+
+  attach(lock, { appState: pollOnly, onChange: (s) => seen.push(s), timer });
+
+  time.advance(4 * MINUTE);
+  scheduled!();
+  assert.equal(seen.length, 1, "the poll reports the warning once");
+  assert.equal(seen[0]?.warning, true);
+
+  time.advance(10_000);
+  lock.touch();
+  assert.equal(seen.length, 2);
+  assert.equal(seen.at(-1)?.state, "unlocked");
+  assert.equal(seen.at(-1)?.warning, false);
+  assert.equal(delays.at(-1), 4 * MINUTE, "and the poll waits for the next warning");
+
+  lock.touch();
+  assert.equal(seen.length, 2, "a tap with no warning to clear changes nothing");
+});
+
 // Attaching to a session that is already warning — a cold start inside the
 // window, or a hook mounted late — leaves only the deadline to wake for.
 test("the poll of a session already warning wakes for the deadline", () => {

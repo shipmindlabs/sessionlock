@@ -580,6 +580,90 @@ test("attach follows the app's lifecycle", () => {
   assert.equal(scheduled, null, "and the timer cancelled");
 });
 
+// onChange was once called only from the poll and from app state changes, so a
+// "lock now" button closed the lock and left the screen showing it open.
+test("lock() and unlock() each reach onChange once", () => {
+  const time = clock();
+  const lock = lockWith(time);
+  const seen: Snapshot[] = [];
+  const timer: Timer = { set: () => 1, clear() {} };
+  const appState: AppStateLike = { addEventListener: () => ({ remove() {} }) };
+
+  attach(lock, { appState, onChange: (s) => seen.push(s), timer });
+  assert.equal(seen.length, 0, "attaching to an open session changes nothing");
+
+  lock.lock();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]?.state, "locked");
+  assert.equal(seen[0]?.reason, "manual");
+
+  lock.unlock();
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1]?.state, "unlocked");
+  assert.equal(seen[1]?.reason, null);
+});
+
+test("a grace-length trip that changes nothing does not reach onChange", () => {
+  const time = clock();
+  const lock = lockWith(time, { graceMs: 2000 });
+  const seen: Snapshot[] = [];
+
+  let listener: ((state: string) => void) | null = null;
+  const appState: AppStateLike = {
+    addEventListener(_type, callback) {
+      listener = callback;
+      return { remove() {} };
+    },
+  };
+  const timer: Timer = { set: () => 1, clear() {} };
+
+  attach(lock, { appState, onChange: (s) => seen.push(s), timer });
+
+  listener!("background");
+  time.advance(2000);
+  listener!("active");
+
+  assert.equal(lock.locked, false);
+  assert.deepEqual(seen, []);
+});
+
+test("detaching stops onChange from hearing later changes", () => {
+  const time = clock();
+  const lock = lockWith(time);
+  const seen: Snapshot[] = [];
+  const timer: Timer = { set: () => 1, clear() {} };
+  const appState: AppStateLike = { addEventListener: () => ({ remove() {} }) };
+
+  const detach = attach(lock, { appState, onChange: (s) => seen.push(s), timer });
+  lock.lock();
+  assert.equal(seen.length, 1);
+
+  detach();
+  lock.unlock();
+  lock.lock();
+  assert.equal(seen.length, 1);
+});
+
+// Recording the departure of an app launched into the background can itself
+// close the lock, and no later event would announce that change again.
+test("a lock that attaching closes reaches onChange", () => {
+  const time = clock();
+  const lock = lockWith(time);
+  const seen: Snapshot[] = [];
+  const timer: Timer = { set: () => 1, clear() {} };
+  const appState: AppStateLike = {
+    currentState: "background",
+    addEventListener: () => ({ remove() {} }),
+  };
+
+  time.advance(6 * MINUTE);
+  attach(lock, { appState, onChange: (s) => seen.push(s), timer });
+
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]?.state, "locked");
+  assert.equal(seen[0]?.reason, "idle");
+});
+
 // attach maps every non-active state to background(), and iOS sends two of
 // them when the app switcher opens: the time spent visible in the switcher has
 // to count towards the background timeout.
@@ -790,6 +874,36 @@ test("a throwing listener does not cost attach its reschedule", () => {
   time.advance(6 * MINUTE);
   assert.throws(() => scheduled!(), { message: "render failed" });
   assert.equal(lock.locked, true, "and the session still idled out");
+});
+
+// onChange shares a listener with the reschedule, so the order inside it is
+// what keeps a screen that fails to render from stopping the poll.
+test("a throwing onChange does not cost the poll its reschedule", () => {
+  const time = clock();
+  const lock = lockWith(time);
+
+  let scheduled: (() => void) | null = null;
+  const timer: Timer = {
+    set(callback) {
+      scheduled = callback;
+      return 1;
+    },
+    clear() {
+      scheduled = null;
+    },
+  };
+  const appState: AppStateLike = { addEventListener: () => ({ remove() {} }) };
+  const onChange = () => {
+    throw new Error("render failed");
+  };
+
+  attach(lock, { appState, onChange, timer });
+
+  assert.throws(() => lock.lock(), { message: "render failed" });
+  assert.equal(scheduled, null, "a locked session is not polled");
+
+  assert.throws(() => lock.unlock(), { message: "render failed" });
+  assert.notEqual(scheduled, null, "the poll was set before onChange threw");
 });
 
 test("after detaching, unlocking sets no timer", () => {

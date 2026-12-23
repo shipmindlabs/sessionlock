@@ -138,6 +138,11 @@ surfaces.
 `attach` listens for foreground and background transitions and returns a
 function that removes the listener and cancels the timer.
 
+`onChange` receives every change the lock announces, and nothing else. A tap
+that clears a warning, a `lock()` and an `unlock()` reach the screen just as a
+timeout does, each of them once, and a trip through a system prompt that changed
+nothing is not reported. After detaching it hears nothing further.
+
 It also reads `appState.currentState`. A process launched into the background —
 by a silent push or a background fetch — is never sent a change event for the
 departure it began in, so `attach` records one, and the background timeout
@@ -151,7 +156,9 @@ which is the distinction the whole library rests on. It wakes when the idle
 deadline falls due, and earlier when a warning does, which means
 `idleAfterMs: Infinity` — a lock that applies only on leaving — sets no timer at
 all. It uses `subscribe` so that unlocking restarts the poll straight away,
-instead of leaving the session unpolled until the app next changes state.
+instead of leaving the session unpolled until the app next changes state. The
+poll is rescheduled before `onChange` is called, so a screen that throws does
+not stop it.
 
 ## The clock
 
