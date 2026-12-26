@@ -73,6 +73,7 @@ export type Options = {
   /**
    * The clock. Defaults to the wall clock, which keeps counting while the
    * device sleeps and the app is suspended; a replacement has to do the same.
+   * A reading that is not a valid date closes the lock.
    */
   readonly now?: () => Date;
 };
@@ -146,7 +147,9 @@ export class SessionLock {
       idleAfterMs,
       warnBeforeMs: duration("warnBeforeMs", options.warnBeforeMs ?? 0),
     };
-    this.#lastActivityAt = this.#options.now().getTime();
+    const now = this.#readClock();
+    if (now === null) throw new RangeError("now must return a valid date, got an invalid one");
+    this.#lastActivityAt = now;
     this.#reported = this.snapshot;
   }
 
@@ -163,11 +166,15 @@ export class SessionLock {
     return this.#state === "locked";
   }
 
-  /** Milliseconds until an idle lock, or 0 when it is already due. */
+  /**
+   * Milliseconds until an idle lock, or 0 when it is already due. A clock that
+   * cannot be read makes it due.
+   */
   get msUntilIdleLock(): number {
     if (this.#state === "locked") return 0;
-    const elapsed = this.#options.now().getTime() - this.#lastActivityAt;
-    return Math.max(0, this.#options.idleAfterMs - elapsed);
+    const now = this.#readClock();
+    if (now === null) return 0;
+    return Math.max(0, this.#options.idleAfterMs - (now - this.#lastActivityAt));
   }
 
   /**
@@ -181,8 +188,9 @@ export class SessionLock {
     // subtraction below it would also be Infinity minus Infinity for a lock
     // that only applies on leaving, and NaN is under no limit and over none.
     if (warnBeforeMs >= idleAfterMs) return 0;
-    const elapsed = this.#options.now().getTime() - this.#lastActivityAt;
-    return Math.max(0, idleAfterMs - warnBeforeMs - elapsed);
+    const now = this.#readClock();
+    if (now === null) return 0;
+    return Math.max(0, idleAfterMs - warnBeforeMs - (now - this.#lastActivityAt));
   }
 
   /**
@@ -213,10 +221,14 @@ export class SessionLock {
    * Letting it move activity meant a session that left 29 minutes into a
    * 30-minute idle limit came back unlocked four minutes later, because the
    * absence itself was inside the background limit.
+   *
+   * Ignored too when the clock cannot be read: there is no time to record.
    */
   touch(): this {
     if (this.#state === "locked" || this.#leftForegroundAt !== null) return this;
-    this.#lastActivityAt = this.#options.now().getTime();
+    const now = this.#readClock();
+    if (now === null) return this;
+    this.#lastActivityAt = now;
     this.#announce();
     return this;
   }
@@ -227,7 +239,8 @@ export class SessionLock {
    */
   check(): Snapshot {
     if (this.#state === "locked") return this.snapshot;
-    if (this.#options.now().getTime() - this.#lastActivityAt >= this.#options.idleAfterMs) {
+    const now = this.#readClock();
+    if (now === null || now - this.#lastActivityAt >= this.#options.idleAfterMs) {
       return this.#lock("idle");
     }
     return this.#announce();
@@ -244,7 +257,9 @@ export class SessionLock {
    */
   background(): Snapshot {
     if (this.#state === "locked") return this.snapshot;
-    const now = this.#options.now().getTime();
+    const now = this.#readClock();
+    // A departure with no time on it leaves the absence unmeasurable.
+    if (now === null) return this.#lock("backgrounded");
     if (now - this.#lastActivityAt >= this.#options.idleAfterMs) return this.#lock("idle");
     // Leaving is announced more than once: iOS reports "inactive" when the app
     // switcher opens, with the app's content visible in it, and "background"
@@ -261,7 +276,8 @@ export class SessionLock {
   foreground(): Snapshot {
     if (this.#state === "locked") return this.snapshot;
 
-    const now = this.#options.now().getTime();
+    const now = this.#readClock();
+    if (now === null) return this.#lock("backgrounded");
     const leftAt = this.#leftForegroundAt;
     this.#leftForegroundAt = null;
 
@@ -301,12 +317,19 @@ export class SessionLock {
     return this.#lock("manual");
   }
 
-  /** The user authenticated. The idle clock starts again from now. */
+  /**
+   * The user authenticated. The idle clock starts again from now, so a clock
+   * that cannot be read throws a RangeError and the lock stays closed.
+   */
   unlock(): Snapshot {
+    const now = this.#readClock();
+    if (now === null) {
+      throw new RangeError("now must return a valid date to unlock, got an invalid one");
+    }
     this.#state = "unlocked";
     this.#reason = null;
     this.#leftForegroundAt = null;
-    this.#lastActivityAt = this.#options.now().getTime();
+    this.#lastActivityAt = now;
     return this.#announce();
   }
 
@@ -336,11 +359,14 @@ export class SessionLock {
     // process launched into the background, and clearing it here made the
     // order of the two calls decide whether the absence was ever measured.
 
+    const now = this.#readClock();
+    if (now === null) return this.#lock("backgrounded");
+
     // Judged directly rather than through foreground(). That path grants a
     // grace period for a trip through a biometric sheet, and a cold start is
     // not that — routing through it made force-quitting the app a way around
     // the lock, which is the hole this method exists to close.
-    const away = this.#options.now().getTime() - this.#lastActivityAt;
+    const away = now - this.#lastActivityAt;
     // A snapshot stamped later than now — written before the clock was set
     // back, or by hand — has a negative age, which is under every limit. It
     // restored unlocked with a countdown as long as the stamp was wrong.
@@ -348,6 +374,16 @@ export class SessionLock {
     else if (away >= this.#options.backgroundAfterMs) this.#close("backgrounded");
     else if (away >= this.#options.idleAfterMs) this.#close("idle");
     return this.#announce();
+  }
+
+  /**
+   * The time in milliseconds, or null when the clock returns an invalid date.
+   * Every comparison against NaN is false, so a reading used unchecked kept
+   * the session open however long the app was away.
+   */
+  #readClock(): number | null {
+    const at = this.#options.now().getTime();
+    return Number.isFinite(at) ? at : null;
   }
 
   #close(reason: LockReason): void {
