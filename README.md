@@ -178,6 +178,14 @@ evidence that the session is still live. A clock moved forward can only make an
 absence look longer, so it can lock early but never late. Skew smaller than
 `graceMs` is ignored, like any other short absence.
 
+A clock that cannot be read closes the lock for the same reason. When `now`
+returns an invalid date there is no interval to measure, so `check()` locks with
+the reason `idle`, and leaving, returning or restoring an open session locks
+with `backgrounded`. Until the clock reads again `touch()` is ignored, the
+countdowns answer `0`, and `unlock()` throws a `RangeError` and leaves the lock
+closed. A clock that is invalid from the start is refused with a `RangeError`
+when the lock is built.
+
 ## No React Native import
 
 `AppState` arrives as an argument typed by its shape, and so does the clock and
